@@ -1,0 +1,8 @@
+{
+  "color": [
+    { "name": "start_window_background", "value": "#0d1117" },
+    { "name": "bg_dark", "value": "#0d1117" },
+    { "name": "accent_cyan", "value": "#22d3ee" },
+    { "name": "text_primary", "value": "#e6edf3" }
+  ]
+}

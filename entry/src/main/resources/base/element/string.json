@@ -1,0 +1,15 @@
+{
+  "string": [
+    { "name": "app_name", "value": "BYD 控车" },
+    { "name": "module_desc", "value": "车辆蓝牙钥匙控制 App 鸿蒙版" },
+    { "name": "MainAbility_desc", "value": "BYD 控车" },
+    { "name": "MainAbility_label", "value": "BYD 控车" },
+    { "name": "perm_bt_access", "value": "蓝牙控车与走近解锁需要使用蓝牙，扫描并连接车机" },
+    { "name": "perm_location", "value": "系统要求蓝牙扫描必须授权定位权限" },
+    { "name": "perm_keep_bg", "value": "后台持续扫描车机信号需要长时后台任务" },
+    { "name": "perm_internet", "value": "云端控车与车况查询需要联网" },
+    { "name": "perm_camera", "value": "扫描比亚迪授权二维码需要使用相机" },
+    { "name": "widget_display_name", "value": "车辆状态" },
+    { "name": "widget_desc", "value": "电量续航与门锁状态一览" }
+  ]
+}

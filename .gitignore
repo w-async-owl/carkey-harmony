@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+oh_modules/
+
+# DevEco Studio / Hvigor
+.hvigor/
+.idea/
+.vscode/
+entry/build/
+entry/.preview/
+entry/.cxx/
+.cxx/
+build/
+local.properties
+
+# Build outputs / packages
+*.hap
+*.hap.md5
+dist/
+dist-*.hap
+
+# Logs
+*.log
+
+# Local signing material — never commit
+build-profile.signed.json5.bak
+*.bak
+*.p12
+*.p7b
+*.cer
+*.jks
+*.pem
+*.key
+
+# OS / editor
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+{
+  "app": {
+    "bundleName": "com.qinplus.car.carkey",
+    "vendor": "qinplus",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name",
+    "versionCode": 323,
+    "versionName": "1.4.3",
+    "buildVersion": "1"
+  }
+}
