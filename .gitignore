@@ -24,13 +24,19 @@ dist-*.hap
 
 # Local signing material — never commit
 build-profile.signed.json5.bak
+build-profile.signed.json5
+build-profile.unsigned.json5
+build-profile.unsigned.json5.bak
 *.bak
 *.p12
 *.p7b
 *.cer
+*.csr
 *.jks
+*.keystore
 *.pem
 *.key
+tools/local-signing.ps1
 
 # OS / editor
 .DS_Store

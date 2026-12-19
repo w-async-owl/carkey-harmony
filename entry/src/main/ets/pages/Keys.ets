@@ -22,7 +22,7 @@ import { Preferences } from '../common/Preferences';
 import { BleDaemon } from '../service/BleDaemon';
 
 /** 页面构建标记：换包后操作记录第一行会打出来，用来确认装的到底是哪一版 */
-const UI_BUILD: string = '2026-12-19a-retry';
+const UI_BUILD: string = '2026-12-19b-pwrstale';
 
 /* ★ 深浅色双主题（2026-12-17）：原来这里是写死的深色常量，首页其它页（H5）
    跟随系统/手动主题切换时钥匙页永远是一块黑底。现在由 Index 把当前 dark
@@ -290,7 +290,13 @@ export struct Keys {
   }
 
   private async pollCan(): Promise<void> {
-    if (this.busy || !DeviceLink.get().connected()) {
+    /* ★ 1.4.4：页面忙（读日志/OTA/刷新）时直接跳过本轮轮询，保留上一次的
+       canUp / pwrSt，不要把 canUp 置 false —— 否则读日志/导出时 CAN 会被
+       误显示成 down（导出日志头里也会写错）。 */
+    if (this.busy) {
+      return;
+    }
+    if (!DeviceLink.get().connected()) {
       this.canUp = false;
       return;
     }
@@ -375,7 +381,9 @@ export struct Keys {
         return;
       }
       const lines: string[] = t.split('\n');
-      const keep: string[] = lines.length > 120 ? lines.slice(lines.length - 120) : lines;
+      /* ★ 1.4.4：设备环形日志本来就是 200 行，原来只保留末 120 行会把
+         CAN 风暴/重装、0x36E 最后一次变化等关键前因截掉。 */
+      const keep: string[] = lines.length > 200 ? lines.slice(lines.length - 200) : lines;
       this.devLogText = keep.join('\n');
       this.put('✓ 已读设备日志（' + t.length + ' 字符，显示末 ' + keep.length + ' 行）');
     } catch (e) {
@@ -421,8 +429,9 @@ export struct Keys {
         '车机地址: ' + maskMac(this.dCarMac) + '\n' +
         '链路: ' + (this.dConnected ? ('已连接 MTU ' + this.dMtu.toString()) : '未连接') + '\n' +
         'CAN: ' + (this.canUp ? ('up rx=' + this.canRx.toString() + ' any=' + this.canAny.toString()) : 'down') + '\n' +
-        '电源: ' + (this.pwrSt === 2 ? '已启动' : (this.pwrSt === 1 ? '通电未启动' :
-          (this.pwrSt === 0 ? '下电' : '未知'))) + '\n' +
+        '电源: ' + (!this.pwrFresh() ? '未知（无有效实时数据）' :
+          (this.pwrSt === 2 ? '已启动' : (this.pwrSt === 1 ? '通电未启动' :
+          (this.pwrSt === 0 ? '下电' : '未知')))) + '\n' +
         '----------------------------------------\n';
       const f = fileIo.openSync(uris[0],
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
@@ -748,22 +757,36 @@ export struct Keys {
    *   上电状态：Q:canstat 的 pwrSt（0x36E，-1 未知 / 0 下电 / 1 通电未启动 / 2 已启动）
    * 优先级（同一时刻两件事都可能为真，按「更重要的那件事」说）：
    *   已上电 > 已锁车 > 已解锁 / 未上电 > 未上电 > 未获取
+   * ★ 1.4.4：pwrSt 必须「新鲜」才认 —— 要求 CAN 在线且 pwrAgo ≤ 15s
+   *   （和固件 2.2.12 的 PWR_STALE_MS 对齐）。车下电休眠/风暴重装漏帧时
+   *   固件会输出 pwrSt=-1；老固件即使还缓存着 IG，这里也会因 pwrAgo 过大
+   *   而忽略，退回锁状态显示「已锁车」，不再误报「已上电」。
    */
+  private pwrFresh(): boolean {
+    if (!this.canUp) {
+      return false;
+    }
+    if (this.pwrSt !== 0 && this.pwrSt !== 1 && this.pwrSt !== 2) {
+      return false;
+    }
+    return this.pwrAgo <= 15000;
+  }
+
   private vehStateText(): string {
-    if (this.pwrSt === 1 || this.pwrSt === 2) {
+    if (this.pwrFresh() && (this.pwrSt === 1 || this.pwrSt === 2)) {
       return '已上电';
     }
     if (this.canLockKnown) {
       return this.canLocked ? '已锁车' : '已解锁 / 未上电';
     }
-    if (this.pwrSt === 0) {
+    if (this.pwrFresh() && this.pwrSt === 0) {
       return '未上电';
     }
     return '未获取';
   }
 
   private vehStateColor(): string {
-    if (this.pwrSt === 1 || this.pwrSt === 2) {
+    if (this.pwrFresh() && (this.pwrSt === 1 || this.pwrSt === 2)) {
       return OK;
     }
     if (this.canLockKnown) {

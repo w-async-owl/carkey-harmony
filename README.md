@@ -8,10 +8,11 @@ CarKey Harmony 是一个面向 HarmonyOS 的车辆蓝牙钥匙客户端，配合
 
 - 固件仓库：[`w-async-owl/carkey-firmware`](https://github.com/w-async-owl/carkey-firmware)
 - 固件下载：[Firmware Releases](https://github.com/w-async-owl/carkey-firmware/releases)
-- 当前推荐搭配：**App 1.4.3 对应固件 2.2.11**
+- 当前推荐搭配：**App 1.4.4 对应固件 2.2.13**
 
 | App 版本 | 推荐固件版本 | 说明 |
 |---|---|---|
+| 1.4.4 | 2.2.13 | 车辆状态按 pwrAgo 判新鲜度；读取日志保留 200 行；忙时不再误报 CAN down（2.2.13 修复 2.2.12 PWR 时效下溢） |
 | 1.4.3 | 2.2.11 | 支持 `Q:canstat` 的 `retryIn` 熔断倒计时 |
 | 1.4.1 / 1.4.2 | 2.2.10 ~ 2.2.11 | 支持发射功率挡位显示；旧固件没有 `retryIn` 时自动降级显示 |
 
