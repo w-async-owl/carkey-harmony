@@ -22,7 +22,7 @@ import { Preferences } from '../common/Preferences';
 import { BleDaemon } from '../service/BleDaemon';
 
 /** 页面构建标记：换包后操作记录第一行会打出来，用来确认装的到底是哪一版 */
-const UI_BUILD: string = '2026-12-19b-pwrstale';
+const UI_BUILD: string = '2026-12-24d-unpaired';
 
 /* ★ 深浅色双主题（2026-12-17）：原来这里是写死的深色常量，首页其它页（H5）
    跟随系统/手动主题切换时钥匙页永远是一块黑底。现在由 Index 把当前 dark
@@ -139,6 +139,9 @@ export struct Keys {
 
   // ── 设备 ──
   @State dConnected: boolean = false;
+  /** 固件 2.2.15：当前控制链路是否加密/可信（老固件按 true 处理） */
+  @State dLinkEnc: boolean = true;
+  @State dLinkTrust: boolean = true;
   @State dAddr: string = '';
   @State dCarMac: string = '';
   /** ★ v1.93：缓存的车机地址（Q:config 的 carAddr），清除车辆信息后应同时为空 */
@@ -215,6 +218,8 @@ export struct Keys {
    */
   @State pPairWin: number = -1;
   private pairTimer: number = -1;
+  private pairCheckTick: number = 0;
+  private pairBaselinePaired: boolean = false;
   /** ★ 2026-12-13：手机侧「直连车机」的绑定地址（账户页「当前车机」就是它） */
   @State phoneCar: string = '';
   /** ★ 2026-12-13：手动指定车机地址的输入框 */
@@ -362,15 +367,21 @@ export struct Keys {
     this.busy = true;
     this.put('读取设备日志…');
     try {
-      /* ★ 1.3.4：读日志不再自己 drop/connect。discoverLater 本身就会在
-         “服务表为空/没有控制特征”时断链重试；这里再抢一次重连会两个协程
-         同时操作 client，1.3.3 的闪退就是这么来的。
-         现在只等现有服务发现完成；40 秒还不就绪就明确提示，不再强行重连。 */
-      if (!(await BleCtl.get().waitReady(40000))) {
+      /* ★ 2026-12-24：未配对恢复。原链路可能停在 connected=true / chr=null 的半死
+         状态，waitReady 只会干等 40 秒然后报“特征未就绪”。现在先短等，未就绪就
+         强制丢弃旧链路，按「系统已配对 → 扫描 CarKeyLink」重连一次再读。
+         未加密链路也能读 Q:log（固件 2.2.15 起 H:pair/Q:log 均放行）。 */
+      let ready: boolean = await BleCtl.get().waitReady(1200);
+      if (!ready) {
+        this.put('链路未就绪，正在重新搜索连接设备…');
+        ready = await BleCtl.get().reconnectAndWait(15000);
+      }
+      if (!ready) {
         const b: BleCtl = BleCtl.get();
         this.put('✗ 控制特征未就绪 mtu=' + b.mtuValue().toString() +
           ' svc=' + (b.svcDump.length > 0 ? b.svcDump : '∅') +
-          ' err=' + b.lastErrText());
+          (b.discErr.length > 0 ? (' disc=' + b.discErr) : '') +
+          ' err=' + b.lastErrText() + ' addr=' + b.addrText());
         this.busy = false;
         return;
       }
@@ -676,10 +687,14 @@ export struct Keys {
        名单不是关键路径，连不上时列表给空表就够了。
        ★ 2026-12-14：**等它读完并打一行结果** —— 以前是 fire-and-forget，
        用户按「刷新」完全看不出名单有没有重读（这也是那张小「刷新」显得没用的原因）。 */
-    if (DeviceLink.get().connected()) {
+    if (DeviceLink.get().connected() && this.dLinkEnc && this.dLinkTrust) {
       await this.loadClients(true);
       this.put('已授权手机 ' + this.pList.length + ' 台' +
         (this.pNoCmd ? '（固件不支持 W:list，需要 v1.94+）' : ''));
+    } else if (DeviceLink.get().connected()) {
+      this.pList = [];
+      this.pNoCmd = false;
+      this.put('当前是未加密/未授权恢复链路：可打开配对、读日志；授权名单需配对后读取');
     } else {
       this.pList = [];
     }
@@ -687,6 +702,8 @@ export struct Keys {
 
   private applyInfo(d: DeviceInfo): void {
     this.dConnected = d.connected;
+    this.dLinkEnc = d.linkEnc;
+    this.dLinkTrust = d.linkTrust;
     this.dAddr = d.addr;
     this.dCarMac = d.carMac;
     this.dCarAddr = d.carAddr;
@@ -805,12 +822,16 @@ export struct Keys {
     }
     this.busy = true;
     this.put('开始扫描 / 回连 CarKeyLink…（首次 3~8 秒）');
-    const ok: boolean = await DeviceLink.get().waitReady(12000);
+    /* ★ 2026-12-24：手动“连接设备”必须能强制丢掉半死链路（connected=true 但
+       chr=null），以前只 waitReady 12 秒，坏链路永远不会被重置。 */
+    const ok: boolean = BleCtl.get().isReady()
+      ? true
+      : await BleCtl.get().reconnectAndWait(12000);
     if (!ok) {
       const d: DeviceInfo = await DeviceLink.get().refresh();
       this.applyInfo(d);
       this.put('✗ 连不上设备。诊断：' + BleCtl.get().diagText());
-      this.put('  检查：① 设备已上电；② 手机蓝牙已开；③ 系统设置里 CarKeyLink 已配对');
+      this.put('  检查：① 设备已上电并在广播；② 手机蓝牙已开；③ 未配对也能连，配对丢失就点下面「打开配对」');
     } else {
       this.put('✓ 链路就绪');
       const d: DeviceInfo = await DeviceLink.get().refresh();
@@ -819,9 +840,17 @@ export struct Keys {
       this.put('设备地址 ' + (d.addr.length > 0 ? d.addr : '-') +
         ' ／ 车机地址 ' + (d.carMac.length >= 17 ? d.carMac : '未写入') +
         (d.peerAddr.length >= 17 ? (' ／ 对端 ' + d.peerAddr) : ''));
+      if (!d.linkEnc) {
+        this.put('当前是未加密恢复链路：可打开配对窗口、读设备日志；授权名单需配对后读取');
+      }
     }
     this.busy = false;
-    this.loadClients(true);       // ★ v1.94：连上就把已授权手机名单拉一遍
+    if (DeviceLink.get().connected() && this.dLinkEnc && this.dLinkTrust) {
+      await this.loadClients(true);       // ★ v1.94：连上就把已授权手机名单拉一遍
+    } else if (DeviceLink.get().connected() && (!this.dLinkEnc || !this.dLinkTrust)) {
+      this.pList = [];
+      this.pNoCmd = false;
+    }
   }
 
   /** 一键：把扫码会话里的凭据按协议族拼成 P: 写进设备 */
@@ -1385,32 +1414,76 @@ export struct Keys {
     if (this.busy) {
       return;
     }
-    if (this.pPairWin > 0) {
-      const sec: number = await DeviceLink.get().openPairWindow(0);
-      if (sec >= 0) {
-        this.stopPairTimer();
-        this.pPairWin = 0;
-        this.put('配对窗口已关闭');
-      } else {
-        this.put('✗ 关闭配对窗口失败（链路断了吗？）');
+    this.busy = true;
+    try {
+      const b: BleCtl = BleCtl.get();
+      /* ★ 2026-12-24：未配对恢复时按钮显示只要求 connected，可能 chr 还没发现。
+         先短等 + 必要时强制重新扫描连接，避免直接打过去报一个笼统的“开窗失败”。 */
+      if (!b.isReady()) {
+        this.put('链路未就绪，正在重新搜索连接设备…');
+        let ok: boolean = await b.waitReady(1500);
+        if (!ok) {
+          ok = await b.reconnectAndWait(15000);
+        }
+        const d: DeviceInfo = await DeviceLink.get().refresh();
+        this.applyInfo(d);
+        if (!ok) {
+          this.put('✗ 开窗失败：控制特征未就绪 mtu=' + b.mtuValue().toString() +
+            ' svc=' + (b.svcDump.length > 0 ? b.svcDump : '∅') +
+            (b.discErr.length > 0 ? (' disc=' + b.discErr) : '') +
+            ' err=' + b.lastErrText() + ' addr=' + b.addrText());
+          return;
+        }
       }
-      return;
-    }
-    for (let i = 0; i < 2; i++) {
-      const sec: number = await DeviceLink.get().openPairWindow(120);
-      if (sec > 0) {
-        this.pPairWin = sec;
-        this.startPairTimer();
-        this.put('✓ 配对窗口已打开（' + sec + ' 秒，设备灯在闪）→ 去对方手机的「设置 → 蓝牙」配对 CarKeyLink');
+      if (this.pPairWin > 0) {
+        const r0: string | null = await DeviceLink.get().pairWindowRaw(0);
+        if (r0 !== null && jsonStr(r0, 'ok') === 'true') {
+          this.stopPairTimer();
+          this.pPairWin = 0;
+          this.put('配对窗口已关闭');
+        } else {
+          this.put('✗ 关闭配对窗口失败：' +
+            (r0 === null ? ('无回应 err=' + b.lastErrText()) : r0));
+        }
         return;
       }
-      await sleep(400);
+      let last: string = '';
+      this.pairBaselinePaired = BleCtl.get().hasPairedTarget();
+      for (let i = 0; i < 2; i++) {
+        const r: string | null = await DeviceLink.get().pairWindowRaw(120);
+        if (r !== null && jsonStr(r, 'ok') === 'true') {
+          const sec: number = Number.parseInt(jsonStr(r, 'sec'), 10) || 120;
+          if (sec > 0) {
+            this.pPairWin = sec;
+            this.startPairTimer();
+            this.put('✓ 配对窗口已打开（' + sec + ' 秒，设备灯在闪）→ 去对方手机的「设置 → 蓝牙」配对 CarKeyLink');
+            return;
+          }
+        }
+        last = r === null ? ('无回应 err=' + b.lastErrText()) : r;
+        await sleep(400);
+      }
+      if (last === 'ERR:busy') {
+        this.put('✗ 开窗失败：设备判断已有已加密手机在线（ERR:busy）。如果确认没有别的手机，重启一次 ESP32 清掉旧链路再试');
+      } else if (last === 'ERR:ota') {
+        this.put('✗ 开窗失败：设备正在升级（ERR:ota）');
+      } else if (last === 'ERR:auth') {
+        this.put('✗ 开窗失败：设备拒绝鉴权（ERR:auth）');
+      } else {
+        this.put('✗ 开窗失败：' + (last.length > 0 ? last : ('无回应 err=' + b.lastErrText())));
+      }
+    } catch (e) {
+      this.put('✗ 开窗异常：' + JSON.stringify(e));
+    } finally {
+      /* ★ 2026-12-24：所有提前 return 都必须把 busy 复位，否则开窗成功后
+         整页按钮永久灰掉、点什么都没反应。 */
+      this.busy = false;
     }
-    this.put('✗ 设备拒绝了：当前固件不支持，或这台手机还没被授权（空白设备/已授权手机才能开窗口）');
   }
 
   private startPairTimer(): void {
     this.stopPairTimer();
+    this.pairCheckTick = 0;
     this.pairTimer = setInterval(() => {
       if (this.pPairWin > 0) {
         this.pPairWin = this.pPairWin - 1;
@@ -1418,8 +1491,77 @@ export struct Keys {
       if (this.pPairWin <= 0) {
         this.pPairWin = 0;
         this.stopPairTimer();
+        return;
+      }
+      /* 配对窗口开着时每 2 秒自动查一次：系统里配对成功后不用用户手点刷新，
+         自动关窗、催固件把当前链路加密并刷新界面。 */
+      this.pairCheckTick++;
+      if (this.pairCheckTick >= 2) {
+        this.pairCheckTick = 0;
+        this.autoCheckAfterPair();
       }
     }, 1000);
+  }
+
+  /** 配对窗口期间自动检测配对结果；成功后关窗、催加密、刷新状态和授权名单。 */
+  private async autoCheckAfterPair(): Promise<void> {
+    if (this.busy || this.otaRunning || !this.dConnected || this.pPairWin <= 0) {
+      return;
+    }
+    const b: BleCtl = BleCtl.get();
+    if (!b.isReady()) {
+      return;
+    }
+    this.busy = true;
+    let success: boolean = false;
+    let switched: boolean = false;
+    try {
+      let d: DeviceInfo = await DeviceLink.get().refresh();
+      this.applyInfo(d);
+      if (d.connected && d.linkEnc && d.linkTrust) {
+        success = true;
+      } else if (d.connected && !d.linkEnc &&
+                 (d.phoneEncN > 0 || (!this.pairBaselinePaired && b.hasPairedTarget()))) {
+        switched = true;
+        this.put('检测到系统已配对成功，关闭配对窗口并切换到加密链路…');
+        await DeviceLink.get().pairWindowRaw(0);
+        this.stopPairTimer();
+        this.pPairWin = 0;
+        /* Q:config 在未加密链路会被固件丢弃，但丢弃前会清 recovery 并立刻催加密；
+           配对窗口已关，固件下一拍就会用新 LTK 把当前链路加密。 */
+        await b.request('Q:config');
+        for (let i = 0; i < 8; i++) {
+          await sleep(600);
+          if (!b.isReady()) {
+            await b.waitReady(3000);
+          }
+          if (!b.isConnected()) {
+            continue;
+          }
+          d = await DeviceLink.get().refresh();
+          this.applyInfo(d);
+          if (d.linkEnc && d.linkTrust) {
+            success = true;
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      hilog.warn(0x0C4B, 'Keys', 'autoCheckAfterPair failed');
+    }
+    this.busy = false;
+    if (success) {
+      this.stopPairTimer();
+      this.pPairWin = 0;
+      if (!switched) {
+        await DeviceLink.get().pairWindowRaw(0);
+      }
+      this.put('✓ 配对成功：已切换到加密可信链路，界面已刷新');
+      await this.loadClients(true);
+      this.put('已授权手机 ' + this.pList.length + ' 台');
+    } else if (switched) {
+      this.put('已关闭配对窗口，但控制链路还没加密；请点「刷新」或重新打开配对再试');
+    }
   }
 
   private stopPairTimer(): void {
@@ -1431,7 +1573,8 @@ export struct Keys {
 
   /** 读名单。设备没连 → 空表；固件 < v1.94 不认 W:list → pNoCmd（界面要说清原因）。 */
   private async loadClients(force: boolean = false): Promise<void> {
-    if (!DeviceLink.get().connected() || this.otaRunning) {
+    if (!DeviceLink.get().connected() || this.otaRunning ||
+        !this.dLinkEnc || !this.dLinkTrust) {
       this.pList = [];
       this.pNoCmd = false;
       return;
@@ -1727,15 +1870,29 @@ export struct Keys {
               .width('100%')
               .margin({ bottom: 8 })
 
+            /* ★ 2026-12-24：手机侧配对丢失后，App 连上的是未加密恢复链路；
+               名单不可读，但配对开关和设备日志必须可用（固件 2.2.15 起放行）。 */
+            if (this.dConnected && (!this.dLinkEnc || !this.dLinkTrust)) {
+              Text('当前是未配对/未加密恢复链路：可以「打开配对」、读设备日志；授权名单需配对后查看。')
+                .fontSize(10.5)
+                .fontColor(WARN)
+                .width('100%')
+                .margin({ bottom: 8 })
+            }
+
             /* ★ 2026-12-13（用户：「做个配对开关，不用每次都按 BOOT」）：
                固件 < 2.0.2 没有 pairWin 字段 → pPairWin = -1 → 这块整块不显示，
-               不会出现"按了没反应"的按钮。 */
-            if (this.dConnected && this.pPairWin >= 0) {
+               不会出现"按了没反应"的按钮。
+               ★ 2026-12-24：Q:status 临时失败（statusOk=false）也显示，让未配对
+               恢复链路仍能尝试发送 H:pair（成功后 pairTap 会更新 pPairWin）。 */
+            if (this.dConnected && (this.pPairWin >= 0 || !this.dStatusOk || !this.dLinkEnc || !this.dLinkTrust)) {
               Column({ space: 6 }) {
                 Row({ space: 10 }) {
                   Text(this.pPairWin > 0
                     ? ('配对窗口开着 · 剩 ' + this.pPairWin + 's')
-                    : '配对新手机')
+                    : ((!this.dLinkEnc || !this.dLinkTrust)
+                      ? '未配对恢复 · 配对开关'
+                      : (this.pPairWin < 0 ? '未配对恢复 · 配对开关' : '配对新手机')))
                     .fontSize(12)
                     .fontColor(this.pPairWin > 0 ? OK : FG)
                     .layoutWeight(1)
@@ -1762,9 +1919,11 @@ export struct Keys {
 
                 Text(this.pPairWin > 0
                   ? '现在去对方手机的「设置 → 蓝牙」配对 CarKeyLink（设备灯在闪）；配完点上面「CarKeyLink 设备」卡的「刷新」，日志里会显示名单几台。'
-                  : (this.pList.length === 0
-                    ? '空白设备用这个按钮开窗口：2 分钟内在对方手机上配对 CarKeyLink 即可，不用按设备上的 BOOT。'
-                    : '打开后 2 分钟内，对方的手机可在系统蓝牙里配对 CarKeyLink；窗口一关就配不上了。'))
+                  : (((!this.dLinkEnc || !this.dLinkTrust) || this.pPairWin < 0)
+                    ? '手机丢了配对也能用：点「打开配对」，2 分钟内在系统蓝牙里重新配对 CarKeyLink，不用拆壳按 BOOT。'
+                    : (this.pList.length === 0
+                      ? '空白设备用这个按钮开窗口：2 分钟内在对方手机上配对 CarKeyLink 即可，不用按设备上的 BOOT。'
+                      : '打开后 2 分钟内，对方的手机可在系统蓝牙里配对 CarKeyLink；窗口一关就配不上了。')))
                   .fontSize(10)
                   .fontColor(DIM)
                   .width('100%')
@@ -1777,9 +1936,17 @@ export struct Keys {
             }
 
             if (!this.dConnected) {
-              Text('设备未连接：点下面「连接设备」再回来刷新')
+              Text('设备未连接：先点下面「搜索并连接设备」（未配对也会走未加密链路搜索），连上后就能开配对窗口和读日志。')
                 .fontSize(11)
                 .fontColor(WARN)
+                .width('100%')
+              Row({ space: 10 }) {
+                this.btn('搜索并连接设备', true, () => {
+                  this.doConnect();
+                })
+              }
+              .width('100%')
+              .margin({ top: 8 })
             } else if (this.pNoCmd) {
               Text('当前固件 ' + (this.dVer.length > 0 ? this.dVer : '?') +
                 ' 还没有名单功能（需要 v1.94 以上）：先用下面「固件升级」刷一次，再来这里看。')
@@ -2319,7 +2486,9 @@ export struct Keys {
             .width('100%')
             /* ★ 设备侧的环形日志（Q:log）：离开锁车链、门把手、上电这些动作
                都在设备里，车上没串口时只能靠它。导出走系统保存面板，
-               默认落在「下载」，文件名带固件版本 + 时间戳。 */
+               默认落在「下载」，文件名带固件版本 + 时间戳。
+               2026-12-24：未配对/未加密链路也放行 Q:log；如果链路半死，
+               readDevLog 会先强制重连再读。 */
             Row({ space: 10 }) {
               this.btn('读设备日志', false, () => {
                 this.readDevLog();

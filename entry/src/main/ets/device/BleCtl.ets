@@ -92,6 +92,9 @@ export class BleCtl {
 
   private client: ble.GattClientDevice | null = null;
   private chr: ble.BLECharacteristic | null = null;
+  /** 连接代次：每次 drop/connect 递增；旧链路的异步回调/服务发现回来时直接丢弃，
+      避免旧连接的 DISCONNECTED / getServices 结果把新链路清空或写成 no-char。 */
+  private connGen: number = 0;
   private scanning: boolean = false;
   private connected: boolean = false;
   private addr: string = '';
@@ -99,6 +102,8 @@ export class BleCtl {
   private lastErr: string = '';
   /** 最近一次服务发现拿到的服务 UUID 列表（诊断用，未连上时为空） */
   svcDump: string = '';
+  /** 最近一次 getServices 失败原因（诊断用，如 get:2900099 / get:timeout / svc-empty） */
+  discErr: string = '';
   private lastStateAt: number = 0;
   private scanAt: number = 0;
   private eventsBound: boolean = false;
@@ -143,16 +148,27 @@ export class BleCtl {
     return this.isReady();
   }
 
-  /** ★ 1.3.3：当前连接的 service discovery 卡死时，重连一次再等控制特征。 */
+  /**
+   * 强制丢掉当前（可能是半死/已发现不到控制特征的）链路，重新走
+   * 「系统配对设备直连 → 扫描 CarKeyLink」流程。
+   * 2026-12-24：未配对恢复必须能扫到新随机地址，不能按旧 addr 直连；
+   * 之前这里先 connectTo(旧 addr) 会在手机换随机地址后一直连旧地址。
+   */
   async reconnectAndWait(timeoutMs: number): Promise<boolean> {
-    const a: string = this.addr;
-    this.dropClient();
-    await sleep(700);
-    if (a.length >= 17) {
-      this.connectTo(a);
-    } else {
-      this.start();
+    this.stopScan();
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
     }
+    this.dropClient();
+    this.addr = '';
+    this.lastErr = 'scan-recovery';
+    await sleep(500);
+    /* ★ 2026-12-24：恢复重连直接扫描 CarKeyLink，不再先走系统已配对列表。
+       手机侧删配对后随机地址已变，旧配对列表可能残留旧地址，直连旧地址只会
+       一直连不上；扫描按设备名找新地址。 */
+    this.startScan();
+    this.startPoll();
     return await this.waitReady(timeoutMs);
   }
 
@@ -235,7 +251,30 @@ export class BleCtl {
   diagText(): string {
     const e: string = this.lastErr.length > 0 ? this.lastErr : 'none';
     return e + ' | addr=' + (this.addr.length > 0 ? this.addr : '-') + ' | mtu=' + this.mtuNow +
-      (this.svcDump.length > 0 ? ' | svc=' + this.svcDump : '');
+      (this.svcDump.length > 0 ? ' | svc=' + this.svcDump : '') +
+      (this.discErr.length > 0 ? ' | disc=' + this.discErr : '');
+  }
+
+  /** 系统蓝牙配对列表里是否已经有 CarKeyLink（用于配对窗口期间检测本机是否刚配对成功） */
+  hasPairedTarget(): boolean {
+    try {
+      const addrs: string[] = connection.getPairedDevices();
+      for (let i = 0; i < addrs.length; i++) {
+        let nm: string = '';
+        try {
+          nm = connection.getRemoteDeviceName(addrs[i]);
+        } catch (e) {
+          nm = '';
+        }
+        const low: string = (nm === undefined || nm === null) ? '' : nm.toLowerCase();
+        if (low === TARGET_NAME || low.indexOf('carkey') >= 0) {
+          return true;
+        }
+      }
+    } catch (e) {
+      // 没有权限或蓝牙服务忙时按未配对处理
+    }
+    return false;
   }
 
   /** 从系统配对列表里找 CarKeyLink 直连（不走扫描） */
@@ -477,9 +516,12 @@ export class BleCtl {
   }
 
   private dropClient(): void {
+    this.connGen++;
     const c: ble.GattClientDevice | null = this.client;
     this.client = null;
     this.chr = null;
+    this.svcDump = '';
+    this.discErr = '';
     this.connected = false;
     this.mtuNow = 23;        /* ★ 必须清掉：否则下次连接会拿上一个链路的 MTU 当 "已协商" */
     if (c !== null) {
@@ -505,7 +547,11 @@ export class BleCtl {
     try {
       const c: ble.GattClientDevice = ble.createGattClientDevice(deviceId);
       this.client = c;
+      const gen: number = ++this.connGen;
       c.on('BLEConnectionStateChange', (st: ble.BLEConnectionChangeState) => {
+        if (gen !== this.connGen || this.client !== c) {
+          return;      /* 旧链路的迟到事件，忽略 */
+        }
         this.lastStateAt = Date.now();
         if (st.state === constant.ProfileConnectionState.STATE_CONNECTED) {
           this.connected = true;
@@ -516,7 +562,7 @@ export class BleCtl {
           this.mtuNow = 23;      /* 新链路：默认 MTU，等 BLEMtuChange 再更新 */
           this.addr = st.deviceId;
           hilog.info(DOMAIN, TAG, 'connected %{public}s', st.deviceId);
-          this.discoverLater();
+          this.discoverLater(gen);
           this.startPoll();
         } else if (st.state === constant.ProfileConnectionState.STATE_DISCONNECTED) {
           hilog.warn(DOMAIN, TAG, 'disconnected');
@@ -559,15 +605,16 @@ export class BleCtl {
     }
   }
 
-  private async discoverLater(): Promise<void> {
+  private async discoverLater(gen: number): Promise<void> {
     // 服务发现要等链路稳定，错开一拍（固件也是一连上就被系统 HID 抢事件）
     await sleep(800);
     const c: ble.GattClientDevice | null = this.client;
-    if (c === null || !this.connected) {
+    if (gen !== this.connGen || c === null || !this.connected) {
       return;
     }
     try {
       c.on('BLEMtuChange', (mtu: number) => {
+        if (gen !== this.connGen || this.client !== c) return;
         this.mtuNow = mtu;
         hilog.info(DOMAIN, TAG, 'MTU -> %{public}d', mtu);
       });
@@ -581,16 +628,21 @@ export class BleCtl {
        固件 2.2.10 起 Q:log 在 MTU<100 时只回最新 6KB，MTU 23 也能用；服务表
        发现失败先**在当前连接上多等几轮**，不踢链。只有用户手动点「连接设备」
        或 GATT 真的卡死（noteGattBusy/recoverLink）才允许重连。 */
-    await this.tryMtu(c);
-    if (this.mtuNow <= 23) {
-      hilog.warn(DOMAIN, TAG, 'mtu still 23, keep link (no reconnect)');
-    }
-    hilog.info(DOMAIN, TAG, 'mtu in use %{public}d', this.mtuNow);
+    /* ★★★ 2026-12-24（真机：删配对后 mtu=517、svc=∅、err=notready）：
+       HarmonyOS BLE 文档明确要求 **连接成功后 getServices() 必须优先调用**，
+       服务发现完成后才能做特征值/描述符操作。原来这里先 setBLEMtuSize(517) 再
+       getServices，GATT 唯一操作槽被 MTU 协商占住，删配对后的新链路服务发现
+       拿不到任何服务（旧配对链路因为有系统缓存才侥幸能用）。现在先做服务发现，
+       找到控制特征后再协商 MTU 和高速参数。 */
     let names: string = '';
+    let found: ble.BLECharacteristic | null = null;
     for (let attempt = 0; attempt < 10; attempt++) {
+      if (gen !== this.connGen || this.client !== c || !this.connected) return;
       try {
         const services: Array<ble.GattService> = await withTimeout<Array<ble.GattService>>(c.getServices(), 8000);
+        if (gen !== this.connGen || this.client !== c || !this.connected) return;
         const list: Array<string> = [];
+        found = null;
         for (let i = 0; i < services.length; i++) {
           const svc: ble.GattService = services[i];
           list.push(svc.serviceUuid);
@@ -600,31 +652,40 @@ export class BleCtl {
           for (let k = 0; k < svc.characteristics.length; k++) {
             const ch: ble.BLECharacteristic = svc.characteristics[k];
             if (BleCtl.normUuid(ch.characteristicUuid) === BleCtl.normUuid(CFG_CHR)) {
-              this.chr = ch;
+              found = ch;
               break;
             }
           }
         }
         names = list.join(' | ');
         this.svcDump = names;
-        if (this.chr !== null) {
-          /* 给系统和 HID 通道一点时间，把这条链路上的 GATT 队列放空 */
-          await sleep(600);
+        this.discErr = services.length === 0 ? 'svc-empty' : '';
+        if (found !== null) {
+          /* 服务发现已完成，现在才做 MTU 协商；等 MTU 落定后再标记 chr 就绪，
+             避免上层请求和 tryMtu 抢同一个 GATT 操作槽。 */
+          await this.tryMtu(c);
+          if (gen !== this.connGen || this.client !== c || !this.connected) return;
+          this.chr = found;
+          await sleep(300);
+          if (gen !== this.connGen || this.client !== c) return;
           hilog.info(DOMAIN, TAG, 'control channel ready (mtu=%{public}d)', this.mtuNow);
-          /* ★ 2026-12-13：特征就绪后请求"高速参数"（连接间隔档位 + 2M PHY）。
-             失败不影响功能（老机型会抛），只影响 OTA 速度。 */
           this.requestHighSpeedParams();
           return;
         }
       } catch (e) {
-        hilog.warn(DOMAIN, TAG, 'getServices attempt %{public}d failed', attempt);
+        if (gen !== this.connGen || this.client !== c) return;
+        const er = e as BusinessError;
+        this.discErr = (er.code !== undefined && er.code !== null)
+          ? ('get:' + er.code.toString()) : ('get:' + (er.message ? er.message : 'timeout'));
+        hilog.warn(DOMAIN, TAG, 'getServices attempt %{public}d failed: %{public}s', attempt, this.discErr);
       }
       await sleep(attempt < 3 ? 700 : 1200);
     }
+    if (gen !== this.connGen || this.client !== c) return;
     this.svcDump = names;
     /* ★ 服务表始终拿不到：保留连接，不再自动踢链。
        界面显示 no-char，用户可手动点「连接设备」重试。 */
-    this.lastErr = 'no-char';
+    this.lastErr = 'no-char' + (this.discErr.length > 0 ? ('(' + this.discErr + ')') : '');
     hilog.warn(DOMAIN, TAG, 'service discovery failed, keep link');
   }
 

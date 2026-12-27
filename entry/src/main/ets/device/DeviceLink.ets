@@ -217,6 +217,13 @@ export class DeviceInfo {
   /** ★ 2026-12-13：配对窗口剩余秒数（Q:status 的 pairWin，0 = 关着）。
       固件 < 2.0.2 没有这个字段 → 保持 -1，界面据此隐藏「配对开关」按钮。 */
   pairWin: number = -1;
+  /** ★ 2026-12-24 / 固件 2.2.15：当前控制链路的加密/可信状态。
+      老固件没有这两个字段 → 默认 true，保持原来的加密链路行为。
+      未加密链路允许 H:pair 与 Q:log，但不允许读 Q:config / W:list。 */
+  linkEnc: boolean = true;
+  linkTrust: boolean = true;
+  /** 设备侧当前已加密的手机链路数（phone.encN），配对后用来判断系统 HID 是否已加密 */
+  phoneEncN: number = 0;
 }
 
 /**
@@ -361,16 +368,25 @@ export class DeviceLink {
          界面据此隐藏「配对开关」，不会对老固件显示一个按了没用的按钮）。 */
       const pw: string = jsonStr(st, 'pairWin');
       d.pairWin = pw.length > 0 ? toInt(pw, 0) : -1;
+      const le: string = jsonStr(st, 'linkEnc');
+      d.linkEnc = le.length === 0 ? true : le === 'true';
+      const lt: string = jsonStr(st, 'linkTrust');
+      d.linkTrust = lt.length === 0 ? true : lt === 'true';
+      d.phoneEncN = toInt(jsonStr(st, 'encN'), 0);
     }
     let cfg: string | null = null;
-    for (let i = 0; i < 3; i++) {
-      cfg = await b.request('Q:config');
-      /* Q:config 一定带 "legacy" 字段；没有就是半截响应 */
-      if (cfg !== null && cfg.charAt(0) === '{' && jsonStr(cfg, 'legacy').length > 0) {
-        break;
+    /* 未加密恢复链路不允许读 Q:config（固件也不放行，dkey 在配置里）。
+       以前这里还会重试 3 次等超时，导致未配对设备点「连接设备」卡很久。 */
+    if (d.statusOk && d.linkEnc && d.linkTrust) {
+      for (let i = 0; i < 3; i++) {
+        cfg = await b.request('Q:config');
+        /* Q:config 一定带 "legacy" 字段；没有就是半截响应 */
+        if (cfg !== null && cfg.charAt(0) === '{' && jsonStr(cfg, 'legacy').length > 0) {
+          break;
+        }
+        cfg = null;
+        await sleep(i === 0 ? 400 : 1200);
       }
-      cfg = null;
-      await sleep(i === 0 ? 400 : 1200);
     }
     if (cfg === null && this.lastCfg.length > 2) {
       cfg = this.lastCfg;       /* 同上：配置读失败就沿用上一次的 */
@@ -430,6 +446,11 @@ export class DeviceLink {
       await sleep(250);
     }
     return this.ble().isReady();
+  }
+
+  /** 强制丢弃半死链路并重新枚举配对/扫描（未配对恢复时用） */
+  async reconnectAndWait(ms: number): Promise<boolean> {
+    return await this.ble().reconnectAndWait(ms);
   }
 
   /** 发一条原始命令（Q:xxx / A:unlock / P:k=v…） */
@@ -587,7 +608,7 @@ export class DeviceLink {
    * @returns 实际打开的秒数；-1 = 设备不认这条命令（老固件）/ 失败
    */
   async openPairWindow(secs: number): Promise<number> {
-    const r: string | null = await this.ble().request('H:pair=' + String(secs));
+    const r: string | null = await this.pairWindowRaw(secs);
     if (r === null) {
       return -1;
     }
@@ -596,6 +617,11 @@ export class DeviceLink {
       return -1;
     }
     return toInt(jsonStr(r, 'sec'), 0);
+  }
+
+  /** 原始 H:pair 回包：区分无回应（链路/特征未就绪）与固件拒绝（ERR:busy/ERR:ota）。 */
+  async pairWindowRaw(secs: number): Promise<string | null> {
+    return this.ble().request('H:pair=' + String(secs));
   }
 
   /**
